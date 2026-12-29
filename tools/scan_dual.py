@@ -66,11 +66,14 @@ def load_alert_env() -> Tuple[str, str, str, str, str]:
 
 OFF_CMDS = {"!off", "/off", "off", "꺼", "끄기", "중지", "정지"}
 ON_CMDS = {"!on", "/on", "on", "켜", "켜기", "시작", "재개"}
+ACK_OFF_TAG = "⏸️ **[OKX 스캐너] 일시정지 완료**"
+ACK_ON_TAG = "▶️ **[OKX 스캐너] 스캔 재개 완료**"
 
 
-def check_discord_toggle(bot_token: str, channel_id: str) -> bool:
+def check_discord_toggle(bot_token: str, channel_id: str, webhook_url: str = "") -> bool:
     """Check latest human message in Discord channel for ON/OFF toggle command.
 
+    Sends a one-time confirmation message via webhook when transitioning to OFF or ON.
     Returns True (enabled) if bot_token/channel_id is not configured or no OFF command is active.
     """
     if not bot_token or not channel_id:
@@ -86,15 +89,25 @@ def check_discord_toggle(bot_token: str, channel_id: str) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             msgs = json.loads(resp.read().decode("utf-8"))
+        seen_off_ack = False
+        seen_on_ack = False
         for m in msgs:
+            content = str(m.get("content") or "").strip()
             author = m.get("author") or {}
             if author.get("bot") or m.get("webhook_id"):
+                if ACK_OFF_TAG in content:
+                    seen_off_ack = True
+                elif ACK_ON_TAG in content:
+                    seen_on_ack = True
                 continue
-            txt = str(m.get("content") or "").strip().lower()
-            first = txt.split()[0] if txt else ""
+            first = content.lower().split()[0] if content else ""
             if first in OFF_CMDS:
+                if webhook_url and not seen_off_ack:
+                    send_discord(webhook_url, content=f"{ACK_OFF_TAG} (다시 켜려면 `켜` 또는 `!on` 입력)")
                 return False
             if first in ON_CMDS:
+                if webhook_url and not seen_on_ack:
+                    send_discord(webhook_url, content=f"{ACK_ON_TAG} (5분봉 감시 재시작)")
                 return True
     except Exception:  # noqa: BLE001
         return True
@@ -811,7 +824,7 @@ def main() -> None:
         return
 
     if args.once_notify:
-        if not check_discord_toggle(discord_bot_token, discord_channel_id):
+        if not check_discord_toggle(discord_bot_token, discord_channel_id, discord_url):
             print("[일시정지] 디스코드 채널에 OFF(꺼/!off) 명령이 활성화되어 있어 스캔을 건너뜁니다. (재개: 켜 또는 !on)")
             return
         list_a, list_b, list_w = run_scan_once(args.bar)
@@ -847,7 +860,7 @@ def main() -> None:
 
     try:
         while True:
-            if not check_discord_toggle(discord_bot_token, discord_channel_id):
+            if not check_discord_toggle(discord_bot_token, discord_channel_id, discord_url):
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] [일시정지] 디스코드 OFF 명령 감지 -> 대기 중 (재개: 켜 또는 !on)")
                 time.sleep(args.interval)
                 continue
