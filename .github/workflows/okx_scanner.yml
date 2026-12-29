@@ -20,8 +20,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install chart renderer (matplotlib)
+        run: python -m pip install -q matplotlib
+
       - name: Run OKX 5m Dual Scanner & Notify Discord
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
         run: |
           python tools/scan_dual.py --bar 5m --once-notify --notify-watch
