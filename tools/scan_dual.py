@@ -10,11 +10,13 @@ ALGO_SPEC.md v2 규칙 구현 (표준 라이브러리 전용, 외부 패키지 �
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import statistics
 import time
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,9 +36,11 @@ MIN_SL_PCT = 0.8
 MAX_SL_PCT = 2.0
 
 
-def load_alert_env() -> Tuple[str, str, str]:
-    """Read DISCORD_WEBHOOK_URL (and optional Telegram env) from environment or .env file."""
+def load_alert_env() -> Tuple[str, str, str, str, str]:
+    """Read Discord webhook/bot env (and optional Telegram env) from environment or .env file."""
     discord_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    discord_bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    discord_channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     for env_path in (Path(".env"), Path(__file__).resolve().parent.parent / ".env"):
@@ -49,33 +53,218 @@ def load_alert_env() -> Tuple[str, str, str]:
                 k, v = k.strip(), v.strip().strip('"').strip("'")
                 if k == "DISCORD_WEBHOOK_URL" and not discord_url:
                     discord_url = v
+                elif k == "DISCORD_BOT_TOKEN" and not discord_bot_token:
+                    discord_bot_token = v
+                elif k == "DISCORD_CHANNEL_ID" and not discord_channel_id:
+                    discord_channel_id = v
                 elif k == "TELEGRAM_BOT_TOKEN" and not token:
                     token = v
                 elif k == "TELEGRAM_CHAT_ID" and not chat_id:
                     chat_id = v
-    return discord_url, token, chat_id
+    return discord_url, discord_bot_token, discord_channel_id, token, chat_id
 
 
-def send_discord(webhook_url: str, content: str = "", embed: Optional[Dict[str, Any]] = None) -> bool:
+OFF_CMDS = {"!off", "/off", "off", "꺼", "끄기", "중지", "정지"}
+ON_CMDS = {"!on", "/on", "on", "켜", "켜기", "시작", "재개"}
+
+
+def check_discord_toggle(bot_token: str, channel_id: str) -> bool:
+    """Check latest human message in Discord channel for ON/OFF toggle command.
+
+    Returns True (enabled) if bot_token/channel_id is not configured or no OFF command is active.
+    """
+    if not bot_token or not channel_id:
+        return True
+    req = urllib.request.Request(
+        f"https://discord.com/api/v10/channels/{channel_id}/messages?limit=20",
+        headers={
+            "Authorization": f"Bot {bot_token}",
+            "User-Agent": "OKX-Dual-Scanner/2.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            msgs = json.loads(resp.read().decode("utf-8"))
+        for m in msgs:
+            author = m.get("author") or {}
+            if author.get("bot") or m.get("webhook_id"):
+                continue
+            txt = str(m.get("content") or "").strip().lower()
+            first = txt.split()[0] if txt else ""
+            if first in OFF_CMDS:
+                return False
+            if first in ON_CMDS:
+                return True
+    except Exception:  # noqa: BLE001
+        return True
+    return True
+
+
+def send_discord(
+    webhook_url: str,
+    content: str = "",
+    embed: Optional[Dict[str, Any]] = None,
+    image_bytes: Optional[bytes] = None,
+    image_name: str = "chart.png",
+) -> bool:
     if not webhook_url:
         return False
     payload: Dict[str, Any] = {}
     if content:
         payload["content"] = content
     if embed:
+        if image_bytes:
+            embed = dict(embed)
+            embed["image"] = {"url": f"attachment://{image_name}"}
         payload["embeds"] = [embed]
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        webhook_url,
-        data=body,
-        headers={"Content-Type": "application/json", "User-Agent": "OKX-Dual-Scanner/2.0"},
-        method="POST",
-    )
+
+    if image_bytes:
+        boundary = f"----OKXScanner{uuid.uuid4().hex}"
+        parts: List[bytes] = []
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="payload_json"\r\n'
+                f"Content-Type: application/json\r\n\r\n"
+                f"{json.dumps(payload, ensure_ascii=False)}\r\n"
+            ).encode("utf-8")
+        )
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="files[0]"; filename="{image_name}"\r\n'
+                f"Content-Type: image/png\r\n\r\n"
+            ).encode("utf-8")
+            + image_bytes
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "OKX-Dual-Scanner/2.0",
+        }
+    else:
+        body = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": "OKX-Dual-Scanner/2.0"}
+
+    req = urllib.request.Request(webhook_url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             return 200 <= resp.status < 300
     except Exception:  # noqa: BLE001
         return False
+
+
+def render_chart_png(kind: str, r: dict, candles: List[Dict[str, Any]], exec_bar: str) -> Optional[bytes]:
+    """Render a dark-theme candlestick PNG with Entry + Short/Mid/Long SL & TP lines overlaid."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle
+    except Exception:  # noqa: BLE001
+        return None
+
+    if not candles:
+        return None
+    bars = candles[-60:]
+    entry = float(r.get("entry") or r.get("watch_lv") or r["px"])
+    side = r["side"]
+    s_mult = 1.0 if side == "LONG" else -1.0
+    sl_s = entry * (1.0 - s_mult * 0.009)
+    sl_m = entry * (1.0 - s_mult * 0.015)
+    sl_l = entry * (1.0 - s_mult * 0.020)
+    r_mid = abs(entry - sl_m)
+    tp_s = entry + s_mult * r_mid * 1.2
+    tp_m = entry + s_mult * r_mid * 2.0
+    tp_l = entry + s_mult * r_mid * 3.5
+
+    levels = [
+        (entry, f"ENTRY {fmt_px(entry)}", "#38bdf8", "-", 2.0),
+        (sl_s,  f"SL1(0.9%) {fmt_px(sl_s)}", "#fb923c", "--", 1.1),
+        (sl_m,  f"SL2(1.5%) {fmt_px(sl_m)}", "#f87171", "--", 1.3),
+        (sl_l,  f"SL3(2.0%) {fmt_px(sl_l)}", "#dc2626", ":",  1.2),
+        (tp_s,  f"TP1(1.2R) {fmt_px(tp_s)}", "#4ade80", "--", 1.1),
+        (tp_m,  f"TP2(2.0R) {fmt_px(tp_m)}", "#10b981", "--", 1.3),
+        (tp_l,  f"TP3(3.5R) {fmt_px(tp_l)}", "#14b8a6", ":",  1.2),
+    ]
+
+    bg = "#0f172a"
+    panel = "#111827"
+    fig, ax = plt.subplots(figsize=(10.5, 5.4), dpi=130)
+    fig.patch.set_facecolor(bg)
+    ax.set_facecolor(panel)
+
+    n = len(bars)
+    # Risk / Reward shaded bands (using Mid SL/TP)
+    ax.axhspan(min(entry, sl_m), max(entry, sl_m), color="#ef4444", alpha=0.09, zorder=0)
+    ax.axhspan(min(entry, tp_m), max(entry, tp_m), color="#10b981", alpha=0.09, zorder=0)
+
+    # Candlesticks
+    for i, b in enumerate(bars):
+        o, h, l, c = b["open"], b["high"], b["low"], b["close"]
+        col = "#22c55e" if c >= o else "#ef4444"
+        ax.plot([i, i], [l, h], color=col, linewidth=1.0, zorder=2)
+        body_lo = min(o, c)
+        body_h = max(abs(c - o), (h - l) * 0.05 + 1e-12)
+        ax.add_patch(Rectangle((i - 0.32, body_lo), 0.64, body_h, facecolor=col, edgecolor=col, linewidth=0.5, zorder=3))
+
+    all_p = [b["high"] for b in bars] + [b["low"] for b in bars] + [lv[0] for lv in levels]
+    pmin, pmax = min(all_p), max(all_p)
+    pad = (pmax - pmin) * 0.08 or pmax * 0.005
+    ymin, ymax = pmin - pad, pmax + pad
+    ax.set_ylim(ymin, ymax)
+    ax.set_xlim(-1, n + 14)
+
+    # Overlay level lines + collision-free right-side labels
+    sorted_lv = sorted(levels, key=lambda x: x[0])
+    min_gap = (ymax - ymin) * 0.052
+    label_ys: List[float] = []
+    for p, _, _, _, _ in sorted_lv:
+        ly = p
+        if label_ys and (ly - label_ys[-1]) < min_gap:
+            ly = label_ys[-1] + min_gap
+        label_ys.append(ly)
+    # Pull down if top overflows
+    for idx in range(len(label_ys) - 1, -1, -1):
+        if label_ys[idx] > ymax - min_gap * 0.4:
+            label_ys[idx] = ymax - min_gap * 0.4
+        if idx > 0 and (label_ys[idx] - label_ys[idx - 1]) < min_gap:
+            label_ys[idx - 1] = label_ys[idx] - min_gap
+
+    for (p, lbl, col, ls, lw), ly in zip(sorted_lv, label_ys):
+        ax.plot([-0.5, n - 0.2], [p, p], color=col, linestyle=ls, linewidth=lw, alpha=0.92, zorder=4)
+        ax.text(
+            n + 0.4, ly, lbl,
+            color="#09090b", fontsize=8.0, fontweight="bold", va="center", ha="left",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor=col, edgecolor="none"),
+            zorder=5,
+        )
+
+    # X-axis timestamps
+    step = max(1, n // 6)
+    ticks = list(range(0, n, step))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([bars[t]["dt"][-5:] for t in ticks], color="#94a3b8", fontsize=8.5)
+    ax.tick_params(axis="y", colors="#94a3b8", labelsize=8.5)
+    ax.grid(color="#334155", alpha=0.35, linestyle="-", linewidth=0.6)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    for sp in ("left", "bottom"):
+        ax.spines[sp].set_color("#334155")
+
+    ax.set_title(
+        f"{r['inst']} ({side} · {exec_bar}) | Px {fmt_px(r['px'])} | Entry {fmt_px(entry)} | 1hRSI {r['rsi_1h']:.1f} | Fund {r['funding_pct']:+.4f}%",
+        color="#f8fafc", fontsize=10.5, fontweight="bold", pad=10, loc="left",
+    )
+
+    buf = io.BytesIO()
+    plt.tight_layout()
+    fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return buf.getvalue()
 
 
 def build_discord_embed(kind: str, r: dict, exec_bar: str) -> Dict[str, Any]:
@@ -603,7 +792,7 @@ def main() -> None:
     parser.add_argument("--test-telegram", action="store_true", help="텔레그램 알림 연결 테스트 후 종료")
     args = parser.parse_args()
 
-    discord_url, token, chat_id = load_alert_env()
+    discord_url, discord_bot_token, discord_channel_id, token, chat_id = load_alert_env()
     if args.test_discord:
         ok = send_discord(
             discord_url,
@@ -622,13 +811,17 @@ def main() -> None:
         return
 
     if args.once_notify:
+        if not check_discord_toggle(discord_bot_token, discord_channel_id):
+            print("[일시정지] 디스코드 채널에 OFF(꺼/!off) 명령이 활성화되어 있어 스캔을 건너뜁니다. (재개: 켜 또는 !on)")
+            return
         list_a, list_b, list_w = run_scan_once(args.bar)
         alerts: List[Tuple[str, dict]] = [("전략A-리테스트", r) for r in list_a] + [("전략B-스윕50%", r) for r in list_b]
         if args.notify_watch:
             alerts += [("관심대기", r) for r in list_w[:5]]
         for kind, r in alerts:
+            img = render_chart_png(kind, r, fetch_candles(r["inst"], args.bar, 65), args.bar) if discord_url else None
             if discord_url:
-                send_discord(discord_url, embed=build_discord_embed(kind, r, args.bar))
+                send_discord(discord_url, embed=build_discord_embed(kind, r, args.bar), image_bytes=img)
             if token and chat_id:
                 send_telegram(token, chat_id, format_signal_alert(kind, r, args.bar))
             print(f"  [알림 발송 완료] {kind}:{r['inst']}:{r['side']}")
@@ -654,6 +847,10 @@ def main() -> None:
 
     try:
         while True:
+            if not check_discord_toggle(discord_bot_token, discord_channel_id):
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] [일시정지] 디스코드 OFF 명령 감지 -> 대기 중 (재개: 켜 또는 !on)")
+                time.sleep(args.interval)
+                continue
             list_a, list_b, list_w = run_scan_once(args.bar)
             now = time.time()
             alerts: List[Tuple[str, dict]] = [("전략A-리테스트", r) for r in list_a] + [("전략B-스윕50%", r) for r in list_b]
@@ -665,7 +862,8 @@ def main() -> None:
                 if now - last_alert.get(key, 0.0) >= cooldown_sec:
                     sent = False
                     if discord_url:
-                        sent = send_discord(discord_url, embed=build_discord_embed(kind, r, args.bar)) or sent
+                        img = render_chart_png(kind, r, fetch_candles(r["inst"], args.bar, 65), args.bar)
+                        sent = send_discord(discord_url, embed=build_discord_embed(kind, r, args.bar), image_bytes=img) or sent
                     if token and chat_id:
                         sent = send_telegram(token, chat_id, format_signal_alert(kind, r, args.bar)) or sent
                     if sent:
