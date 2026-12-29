@@ -857,12 +857,28 @@ def main() -> None:
 
     last_alert: Dict[str, float] = {}
     cooldown_sec = 1800  # 같은 종목·방향 30분 중복 알림 방지
+    bar_sec = 300 if args.bar == "5m" else 900
+
+    def _sleep_until_next_boundary() -> None:
+        """Sleep until the next 5m/15m candle close + 3s while polling Discord ON/OFF every 10s."""
+        now_t = time.time()
+        next_boundary = ((int(now_t) // bar_sec) + 1) * bar_sec + 3
+        wait_s = max(5, int(next_boundary - now_t))
+        target_str = datetime.fromtimestamp(next_boundary).strftime("%H:%M:%S")
+        print(f"\n[{datetime.now().strftime('%H:%M:%S')}] 다음 {args.bar} 마감({target_str}, {wait_s}초 후)에 자동 스캔 대기... (종료: Ctrl+C)")
+        while time.time() < next_boundary:
+            if discord_bot_token and discord_channel_id:
+                check_discord_toggle(discord_bot_token, discord_channel_id, discord_url)
+            rem = next_boundary - time.time()
+            if rem <= 0:
+                break
+            time.sleep(min(10.0, rem))
 
     try:
         while True:
             if not check_discord_toggle(discord_bot_token, discord_channel_id, discord_url):
-                print(f"[{datetime.now().strftime('%H:%M:%S')}] [일시정지] 디스코드 OFF 명령 감지 -> 대기 중 (재개: 켜 또는 !on)")
-                time.sleep(args.interval)
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] [일시정지] 디스코드 OFF 상태 -> 10초마다 켜기 명령 감시 중...")
+                time.sleep(10)
                 continue
             list_a, list_b, list_w = run_scan_once(args.bar)
             now = time.time()
@@ -883,8 +899,7 @@ def main() -> None:
                         print(f"  [알림 발송 완료] {key}")
                     last_alert[key] = now
 
-            print(f"\n[{datetime.now().strftime('%H:%M:%S')}] 다음 스캔까지 {args.interval}초 대기... (종료: Ctrl+C)")
-            time.sleep(args.interval)
+            _sleep_until_next_boundary()
     except KeyboardInterrupt:
         print("\n사용자 요청(Ctrl+C)으로 스캐너를 종료합니다.")
 
